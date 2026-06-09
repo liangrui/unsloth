@@ -328,6 +328,41 @@ GGUF 模型加载流程包括：
 
 **文件**: `core/inference/providers.py`
 
+以下是提供商注册表的结构层次，展示从注册表到各提供商配置、模型列表和定价信息的完整关系：
+
+```mermaid
+graph TD
+    PR[PROVIDER_REGISTRY<br/>静态注册表] --> OA[OpenAI 提供商]
+    PR --> AN[Anthropic 提供商]
+    PR --> GM[Gemini 提供商]
+    PR --> DS[DeepSeek 提供商]
+    PR --> ML[Mistral 提供商]
+    PR --> KM[Kimi 提供商]
+    PR --> QW[Qwen 提供商]
+    PR --> HF[HuggingFace 提供商]
+    PR --> VL[vLLM 提供商]
+    PR --> OL[Ollama 提供商]
+    PR --> OR[OpenRouter 提供商]
+
+    OA --> OA_CFG[base_url / 流式 / 视觉 / 工具调用]
+    OA_CFG --> OA_ML[model_id_allowlist<br/>model_id_denylist<br/>正则过滤模型列表]
+    OA_ML --> OA_PRICE[定价信息<br/>GPT-5.5 / GPT-5.4 / GPT-5.4-mini]
+
+    AN --> AN_CFG[base_url / 流式 / 视觉 / 无工具调用]
+    AN_CFG --> AN_ML[原生 Messages API<br/>需 x-api-key]
+    AN_ML --> AN_PRICE[定价信息<br/>Opus / Sonnet / Haiku<br/>缓存乘数 / Fast模式]
+
+    GM --> GM_CFG[base_url / 流式 / 视觉 / 工具调用]
+    GM_CFG --> GM_ML[原生 Gemini REST API]
+    GM_ML --> GM_PRICE[按量计费]
+
+    KM --> KM_CFG[body_omit: 剥离 temperature/top_p]
+    OR --> OR_CFG[extra_headers: HTTP-Referer / X-Title<br/>curated 模型列表]
+    HF --> HF_CFG[model_list_mode: remote<br/>跨提供商路由]
+    VL --> VL_CFG[用户自定义 base_url<br/>hidden]
+    OL --> OL_CFG[localhost:11434<br/>hidden]
+```
+
 `PROVIDER_REGISTRY` 是一个静态注册表，定义了所有支持的外部 LLM 提供商（第14-357行）：
 
 | 提供商 | base_url | 流式 | 视觉 | 工具调用 | 备注 |
@@ -410,6 +445,34 @@ GGUF 模型加载流程包括：
 | HTML渲染 | `render_html` | 渲染自包含 HTML/CSS/JS 产物 |
 
 **沙箱安全机制**：
+
+以下是沙箱安全检查的完整流程，展示从命令黑名单到最终执行/拒绝的层层防护：
+
+```mermaid
+flowchart TD
+    A[接收执行请求] --> B[命令黑名单检查<br/>_find_blocked_commands]
+    B --> C{发现禁止命令?}
+    C -->|是| REJECT1[拒绝执行<br/>返回安全违规]
+    C -->|否| D[AST 代码安全检查<br/>_check_signal_escape_patterns]
+    D --> E{检测到危险模式?}
+    E -->|是| REJECT2[拒绝执行<br/>返回安全违规]
+    E -->|否| F[SSRF 防护检查<br/>_validate_and_resolve_host]
+    F --> G{解析到私有/回环地址?}
+    G -->|是| REJECT3[拒绝执行<br/>返回安全违规]
+    G -->|否| H[资源限制设置<br/>_sandbox_preexec]
+    H --> I[应用安全限制]
+    I --> I1[NPROC: 进程数限制]
+    I --> I2[FSIZE: 100MB 文件大小限制]
+    I --> I3[AS: 8GB 地址空间限制]
+    I --> I4[CPU: 600s 时间限制]
+    I --> I5[NOFILE: 16384 文件描述符限制]
+    I --> I6[PR_SET_NO_NEW_PRIVS: 禁止提权]
+    I1 & I2 & I3 & I4 & I5 & I6 --> J[构建安全环境<br/>_build_safe_env]
+    J --> J1[白名单环境变量]
+    J --> J2[剥离 HF_TOKEN/WANDB/AWS/GH 凭证]
+    J --> J3[HOME 指向沙箱工作目录]
+    J1 & J2 & J3 --> K[允许执行]
+```
 
 1. **命令黑名单** `_find_blocked_commands()`（第152-279行）：
    - 使用 shlex 解析 + 正则匹配双重检测

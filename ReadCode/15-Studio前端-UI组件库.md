@@ -462,6 +462,24 @@ export const AnimatedShinyText = ({ shimmerWidth = 100, ...props }) => (
 
 Assistant UI 组件是 Unsloth Studio 的核心差异化组件，构建在 `@assistant-ui/react` 框架之上，实现了完整的 AI 对话交互。
 
+### Assistant UI 组件层次结构
+
+```mermaid
+graph TD
+    Thread --> MarkdownText["MarkdownText<br/>Markdown渲染引擎"]
+    Thread --> Reasoning["Reasoning<br/>推理过程展示"]
+    Thread --> ToolGroup["ToolGroup<br/>工具调用分组"]
+    ToolGroup --> ToolFallback["ToolFallback<br/>工具调用回退"]
+    Thread --> Attachment["Attachment<br/>附件系统"]
+    Thread --> Image["Image<br/>图片消息"]
+    MarkdownText --> AudioPlayer["AudioPlayer<br/>音频播放器"]
+    Thread --> ModelSelector["ModelSelector<br/>模型选择器"]
+    ModelSelector --> HubModelPicker["Hub模型选择"]
+    ModelSelector --> LoraModelPicker["LoRA模型选择"]
+    ModelSelector --> ExternalModelPicker["外部提供商选择"]
+    Thread --> Badge["Badge<br/>徽章"]
+```
+
 ### 3.1 Thread — 对话线程
 
 Thread 是最复杂的组件（~2450 行），实现了完整的对话界面：
@@ -1000,6 +1018,21 @@ export function Navbar() {
 - **组件色**：`sidebar-*`、`popover-*`、`card-*` 等
 
 **暗色模式**：通过 `dark:` Tailwind 变体实现，部分组件使用 `dark:invert`（如 OpenAI Logo）或独立的暗色样式
+
+#### 主题系统工作原理
+
+```mermaid
+flowchart TD
+    A["CSS 变量定义<br/>globals.css"] --> B{"主题切换"}
+    B -->|亮色| C["亮色变量集<br/>:root"]
+    B -->|暗色| D["暗色变量集<br/>.dark"]
+    C --> E["语义色映射<br/>--primary / --secondary / ..."]
+    D --> E
+    E --> F["Tailwind 引用<br/>bg-primary / text-muted-foreground"]
+    F --> G["组件样式<br/>Button / Dialog / Card / ..."]
+    G --> H["运行时切换<br/>class 切换 dark 类名"]
+    H --> B
+```
 
 ### 7.2 样式约定
 

@@ -22,6 +22,31 @@ main.tsx
 
 3. **StrictMode 包裹**：React 19 的 StrictMode 在开发模式下会双重挂载组件，`useTauriBackend` 等 hook 通过 `mountedRef` 来防止重复初始化。
 
+**应用启动时序图：**
+
+```mermaid
+sequenceDiagram
+    participant Main as main.tsx
+    participant Polyfill as UUID Polyfill
+    participant I18n as initializeLocale()
+    participant Device as fetchDeviceType()
+    participant Store as usePlatformStore
+    participant React as React Render
+
+    Main->>Polyfill: 检测 crypto.randomUUID
+    alt 不可用
+        Polyfill->>Polyfill: 注入 v4 UUID 兼容实现
+    end
+    Main->>I18n: 初始化国际化
+    I18n->>I18n: 读取 localStorage 语言设置
+    I18n->>I18n: 设置 document.documentElement.lang
+    Main->>Device: 获取设备类型（异步）
+    Device->>Store: 写入 deviceType + chatOnly
+    Device->>Store: 设置 fetched = true
+    Main->>React: createRoot().render()
+    React->>React: <StrictMode><App /></StrictMode>
+```
+
 ### 1.2 app.tsx — 顶层组件
 
 `src/app/app.tsx` 极其精简，仅做一件事：
@@ -249,6 +274,39 @@ export const env = {
 
 `src/hooks/` 目录包含 17 个自定义 hooks，按功能可分为以下几类：
 
+**Hooks 分类体系：**
+
+```mermaid
+graph TD
+    Hooks["src/hooks/<br/>17个自定义Hooks"]
+
+    Hooks --> HW["硬件信息"]
+    Hooks --> HF["HF搜索"]
+    Hooks --> Tauri["Tauri桌面端"]
+    Hooks --> UI["UI辅助"]
+
+    HW --> HW1["useGpuInfo<br/>GPU名称/显存"]
+    HW --> HW2["useHardwareInfo<br/>硬件+软件版本"]
+    HW --> HW3["useGpuUtilization<br/>训练时GPU监控"]
+
+    HF --> HF1["useHfPaginatedSearch<br/>通用分页搜索基础"]
+    HF --> HF2["useHfModelSearch<br/>模型搜索+优先排序"]
+    HF --> HF3["useHfDatasetSearch<br/>数据集搜索+相关性排序"]
+    HF --> HF4["useHfDatasetSplits<br/>数据集子集/分割"]
+    HF --> HF5["useHfTokenValidation<br/>HF Token验证"]
+    HF --> HF6["useRecommendedModelVram<br/>推荐模型VRAM"]
+
+    Tauri --> T1["useTauriBackend<br/>后端生命周期管理"]
+    Tauri --> T2["useTauriUpdate<br/>应用更新管理"]
+
+    UI --> UI1["useDebouncedValue<br/>输入防抖"]
+    UI --> UI2["useInfiniteScroll<br/>无限滚动"]
+    UI --> UI3["useIsMobile<br/>响应式断点"]
+    UI --> UI4["useSidebarPin<br/>侧边栏固定"]
+    UI --> UI5["useCollapseScrollLock<br/>滚动锁定"]
+    UI --> UI6["useWebUpdateCheck<br/>Web版本检查"]
+```
+
 ### 4.1 硬件信息 Hooks
 
 | Hook | 数据源 | 缓存策略 | 用途 |
@@ -416,6 +474,26 @@ graph TD
 - `setApiBase(port)`：Tauri 后端启动后动态设置端口
 - `apiUrl(path)`：拼接完整 URL，已是绝对路径则直接返回
 - `resetApiBase()`：重置为初始值
+
+**API 请求流程：**
+
+```mermaid
+flowchart LR
+    A["调用 API 函数"] --> B["apiUrl(path)<br/>构建完整URL"]
+    B --> C{"isTauri?"}
+    C -->|是| D["http://127.0.0.1:PORT/api/..."]
+    C -->|否| E["/api/...<br/>Vite代理转发"]
+    D --> F["添加认证头<br/>Authorization: Bearer token"]
+    E --> F
+    F --> G["发送 fetch 请求"]
+    G --> H{"响应状态"}
+    H -->|2xx| I["解析 JSON 响应"]
+    H -->|401| J["认证失败<br/>清除会话 → /login"]
+    H -->|4xx/5xx| K["错误处理<br/>formatFastapiError"]
+    I --> L["返回数据"]
+    J --> M["重定向到登录页"]
+    K --> N["Toast 提示错误"]
+```
 
 ### 7.2 VRAM 估算 — vram.ts
 

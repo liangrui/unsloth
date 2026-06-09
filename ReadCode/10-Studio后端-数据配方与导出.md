@@ -113,6 +113,77 @@ def preview_recipe(recipe, num_records) -> tuple[list[dict], dict | None, dict |
 
 预览返回三元组：`(dataset, artifacts, analysis)`，其中数据集通过 `to_jsonable` 转换为 JSON 安全格式。
 
+### 1.1.7 配方核心类型关系
+
+下图展示了数据配方系统中核心类型之间的依赖与组合关系：
+
+```mermaid
+classDiagram
+    class RecipeConfig {
+        +dict model_providers
+        +dict mcp_providers
+        +list columns
+        +list processors
+        +dict seed_config
+    }
+
+    class ModelProvider {
+        +str name
+        +str provider_type
+        +str api_key
+        +str api_key_env
+        +dict extra_headers
+        +dict extra_body
+    }
+
+    class MCPProvider {
+        +str type
+        +str command
+        +list args
+        +str url
+    }
+
+    class OxcLocalCallableValidatorSpec {
+        +str column_name
+        +str lang
+        +str validation_mode
+        +str code_shape
+    }
+
+    class DataDesignerConfigBuilder {
+        +from_config(recipe) DataDesignerConfigBuilder
+        +register_oxc_local_callable_validators(specs)
+        +add_processor(processor)
+    }
+
+    class DataDesigner {
+        +validate(builder)
+        +preview(num_records) tuple
+        +create(artifact_path) Dataset
+    }
+
+    class ImageContext {
+        -_auto_resolve_context_value()
+        -_unsloth_image_context_patch_applied
+    }
+
+    class Processor {
+        +str type
+        +dict config
+    }
+
+    RecipeConfig "1" --> "*" ModelProvider : build_model_providers
+    RecipeConfig "1" --> "*" MCPProvider : build_mcp_providers
+    RecipeConfig "1" --> "*" OxcLocalCallableValidatorSpec : split_oxc_local_callable_validators
+    RecipeConfig "1" --> "*" Processor : 附加处理器
+    RecipeConfig ..> DataDesignerConfigBuilder : 构建为
+    DataDesignerConfigBuilder ..> DataDesigner : 创建
+    DataDesignerConfigBuilder --> "*" OxcLocalCallableValidatorSpec : 注册验证器
+    ImageContext ..> RecipeConfig : 图像补丁增强
+    MCPProvider : stdio / sse / streamable_http
+    Processor : drop_columns / schema_transform
+```
+
 ### 1.2 HuggingFace 集成（huggingface.py）
 
 文件路径：`core/data_recipe/huggingface.py`
@@ -314,6 +385,58 @@ def _retire_workflow_key(self, job: Job) -> None:
 ```
 
 当任务到达终态时，撤销为本地模型工作流铸造的 `sk-unsloth-*` API 密钥。设计为尽力而为（best-effort），失败时静默吞异常——密钥本身有 24 小时 TTL 兜底。
+
+### 2.3.6 JobManager 任务调度流程
+
+下图展示了 JobManager 从接收请求到任务完成的完整调度流程：
+
+```mermaid
+flowchart TD
+    A[前端提交配方执行请求] --> B[JobManager.start]
+    B --> C[统计 LLM 列数]
+    C --> D{并发锁检查}
+    D -->|已有运行中任务| D1[拒绝请求]
+    D -->|无运行中任务| E[创建 Job 对象]
+    E --> E1[生成 job_id UUID]
+    E1 --> E2[设置状态为 pending]
+    E2 --> F[估算 GitHub 源总量]
+    F --> G[创建子进程 spawn]
+    G --> G1[移除原生路径密钥]
+    G1 --> H[启动事件泵线程 _pump_loop]
+    H --> I[发射 EVENT_JOB_ENQUEUED]
+
+    I --> J[子进程: run_job_process]
+    J --> J1[发射 EVENT_JOB_STARTED]
+    J1 --> J2[构建配置和 DataDesigner]
+    J2 --> J3[注册日志捕获器]
+    J3 --> J4{执行模式}
+    J4 -->|preview| J5[designer.preview]
+    J4 -->|full| J6[designer.create]
+
+    J5 --> K[事件队列推送结果]
+    J6 --> K1[保存到磁盘 Parquet]
+    K1 --> K2{merge_batches?}
+    K2 -->|是| K3[合并为单个 Parquet]
+    K2 -->|否| K4[保留多批次文件]
+    K3 --> K
+    K4 --> K
+
+    K --> L[_pump_loop 读取事件]
+    L --> L1[_read_queue_with_timeout]
+    L1 --> L2[_handle_event]
+    L2 --> L3[parse.py: 日志解析为 ParsedUpdate]
+    L3 --> L4[更新 Job 状态和进度]
+    L4 --> L5[广播 SSE 事件到订阅者]
+
+    L5 --> M[前端 SSE 订阅接收]
+    L5 --> N[状态查询 API]
+
+    L2 --> O{子进程是否存活?}
+    O -->|否| P[排空剩余事件]
+    P --> Q[设置终态]
+    Q --> R[_retire_workflow_key 回收密钥]
+    R --> S[任务完成]
+```
 
 ### 2.4 任务工作进程（worker.py）
 
@@ -656,6 +779,65 @@ def load_checkpoint(self, checkpoint_path, ...) -> Tuple[bool, str]:
 ```
 
 **每次加载都创建新子进程**，确保干净的 Python 解释器状态。这是解决 transformers 版本切换问题的关键设计——不同模型可能需要不同版本的 transformers。
+
+### 4.2.5 ExportOrchestrator 导出编排流程
+
+下图展示了 ExportOrchestrator 从检测模型类型到完成导出的完整编排流程：
+
+```mermaid
+flowchart TD
+    A[前端请求导出] --> B[ExportOrchestrator 接收请求]
+    B --> C{当前是否有子进程?}
+    C -->|是| D[_shutdown_subprocess 关闭旧子进程]
+    D --> D1[排空残留响应]
+    D1 --> D2[发送 shutdown 命令]
+    D2 --> D3[等待优雅退出 10秒]
+    D3 --> D4[强制 terminate → kill]
+    C -->|否| E[_spawn_subprocess 创建新子进程]
+    D4 --> E
+
+    E --> F[worker: FD级日志捕获]
+    F --> G[worker: 激活 transformers 版本]
+    G --> H[worker: 导入 ML 库]
+    H --> I[ExportBackend.load_checkpoint]
+    I --> I1{检测模型类型}
+    I1 -->|CSM/Whisper/SNAC/BiCodec/DAC 音频| I2[FastModel + 音频专用类]
+    I1 -->|视觉模型| I3[FastVisionModel.from_pretrained]
+    I1 -->|文本模型| I4[FastLanguageModel.from_pretrained]
+    I2 --> J[返回 loaded 响应]
+    I3 --> J
+    I4 --> J
+
+    J --> K[Orchestrator 记录模型信息]
+    K --> L{选择导出格式}
+    L -->|merged 16bit/4bit| M[export_merged_model]
+    L -->|GGUF| N[export_gguf]
+    L -->|LoRA 适配器| O[export_lora_adapter]
+    L -->|Base 模型| P[export_base_model]
+
+    M --> Q[发送 export 命令到子进程]
+    N --> Q
+    O --> Q
+    P --> Q
+
+    Q --> R[worker: _handle_export]
+    R --> R1[开启日志转发门控 _log_forward_gate.set]
+    R1 --> R2[调用 ExportBackend 对应方法]
+    R2 --> R3[FD 捕获输出 → resp_queue]
+
+    R3 --> S[_wait_response 等待结果]
+    S --> S1{响应类型}
+    S1 -->|log/status| S2[追加到日志缓冲区 deque]
+    S1 -->|error| S3[抛出 RuntimeError]
+    S1 -->|result| S4[返回导出结果]
+
+    S2 --> S5[SSE 推送到前端]
+    S4 --> T{推送 HuggingFace Hub?}
+    T -->|是| U[push_to_hub / upload_folder]
+    T -->|否| V[返回本地路径]
+    U --> W[导出完成]
+    V --> W
+```
 
 ### 4.3 导出工作进程（worker.py）
 

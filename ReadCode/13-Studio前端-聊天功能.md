@@ -38,6 +38,39 @@ graph TD
     B --> N[ContextUsageBar]
 ```
 
+**ChatPage 组件层次结构**：
+
+```mermaid
+graph TD
+    A[ChatPage] --> B[ChatRuntimeProvider]
+    A --> C[ModelSelector]
+    A --> D[ChatSettingsPanel]
+    A --> E[ContextUsageBar]
+    A --> F[ThreadSidebar]
+
+    B --> G{视图模式}
+    G -->|single| H[SingleContent]
+    G -->|compare| I[CompareContent]
+    G -->|project| J[ProjectLanding]
+
+    H --> K[Thread 消息列表]
+    H --> L[ArtifactSurface]
+    H --> M[SharedComposer]
+
+    I --> N[CompareShell]
+    N --> O[ComparePane 左]
+    N --> P[ComparePane 右]
+    N --> Q[SharedComposer]
+
+    J --> R[ProjectComposer]
+    J --> S[项目对话列表]
+
+    K --> T[AssistantMessage]
+    K --> U[UserMessage]
+    T --> V[ReasoningBlock]
+    T --> W[ToolCallBlock]
+```
+
 **SingleContent 组件**（`chat-page.tsx:193-350`）：使用 `ResizablePanelGroup` 实现聊天线程与 Artifact 面板的可调整布局。Artifact 面板默认占 38%，通过 `requestAnimationFrame` 实现平滑的展开/收起动画，动画时长 260ms。
 
 **CompareContent 组件**（`chat-page.tsx:382-795`）：根据是否为 LoRA 对比分为两条路径：
@@ -209,6 +242,40 @@ export interface ProjectRecord {
 
 **错误处理**（`parseJsonOrThrow`）：统一解析 FastAPI 的 `detail` 字段和通用 `message` 字段，通过 `formatFastApiDetail` 格式化错误信息。
 
+**聊天消息完整请求时序**：
+
+```mermaid
+sequenceDiagram
+    participant 用户 as 用户输入
+    participant SC as SharedComposer
+    participant RP as ChatRuntimeProvider
+    participant CA as chat-adapter
+    participant API as chat-api.ts
+    participant 后端 as /v1/chat/completions
+    participant Store as chat-runtime-store
+    participant UI as 消息列表UI
+
+    用户->>SC: 输入消息 + 点击发送
+    SC->>SC: 校验IME状态与输入有效性
+    SC->>RP: append() 提交消息内容
+    RP->>CA: run({messages, abortSignal})
+    CA->>CA: 解析本地/外部模型类型
+    CA->>CA: 构建OpenAI请求体(参数+工具+推理配置)
+    CA->>API: streamChatCompletions(payload, signal)
+    API->>后端: POST /v1/chat/completions (SSE)
+    后端-->>API: SSE事件流开始
+    API-->>CA: 逐块返回SSE chunks
+    CA->>CA: 解析reasoning_content / tool_status / tool_start&end
+    CA->>Store: 更新contextUsage / runningByThreadId
+    CA-->>RP: assistant-stream 内容流
+    RP-->>UI: 响应式渲染消息
+    后端-->>API: SSE事件流结束 [DONE]
+    API-->>CA: 流结束
+    CA-->>RP: run完成
+    RP->>RP: 触发thread.runEnd事件
+    RP->>RP: ThreadBackendAutosave自动保存
+```
+
 ### 4.2 chat-adapter.ts 适配器模式
 
 `chat-adapter.ts` 实现了 `@assistant-ui/react` 的 `ChatModelAdapter` 接口，是连接 UI 层和 API 层的桥梁。
@@ -341,6 +408,39 @@ export interface ExternalReasoningCapabilities {
 - `providerSupportsBuiltinCodeExecution(providerType, modelId, baseUrl)` — Anthropic Claude 4.x / OpenAI gpt-5.5 / Gemini
 - `providerSupportsBuiltinImageGeneration(providerType, modelId, baseUrl)` — OpenAI gpt-5.x / Gemini Nano Banana
 - `providerSupportsBuiltinWebFetch(providerType)` — 仅 Anthropic
+
+**提供商能力检测流程**：
+
+```mermaid
+flowchart LR
+    A[检测模型ID] --> B{本地 or 外部?}
+    B -->|本地| C[默认能力集]
+    B -->|外部| D[解析providerType]
+
+    D --> E[推理能力检测]
+    E --> E1{providerType?}
+    E1 -->|openai| E2[reasoning_effort 风格]
+    E1 -->|anthropic| E3[enable_thinking 风格]
+    E1 -->|gemini| E4[reasoning_effort 风格]
+    E1 -->|其他| E5[不支持推理]
+
+    D --> F[内置工具检测]
+    F --> F1{providerType + modelId}
+    F1 -->|openai + gpt-5.x| F2[Web搜索 + 图片生成]
+    F1 -->|anthropic + claude-4.x| F3[代码执行 + Web获取]
+    F1 -->|gemini| F4[Web搜索 + 代码执行 + 图片生成]
+    F1 -->|kimi| F5[仅Web搜索]
+    F1 -->|其他| F6[无内置工具]
+
+    D --> G[最大Token限制]
+    G --> G1{模型前缀匹配}
+    G1 -->|deepseek| G2[384000 tokens]
+    G1 -->|gpt-5.5-pro| G3[128000 tokens]
+    G1 -->|默认| G4[按提供商默认值]
+
+    E & F & G --> H[合并为完整能力配置]
+    H --> I[更新UI展示与请求参数]
+```
 
 **最大输出 Token 限制**（`getExternalMaxOutputTokens`）：按提供商和模型前缀匹配，如 DeepSeek 系列上限 384000，OpenAI gpt-5.5-pro 上限 128000。
 

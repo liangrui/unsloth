@@ -145,7 +145,27 @@ API Key 采用 `sk-unsloth-` 前缀（行619），通过 PBKDF2 哈希存储：
 - 哈希后存储于 `app_secrets` 表
 - 验证时返回默认管理员用户名
 
-### 1.4 认证流程图
+### 1.4 JWT 双令牌认证流程
+
+下图展示了 JWT 双令牌认证的完整生命周期：用户登录后同时获得 Access Token 和 Refresh Token，Access Token 过期后通过 Refresh Token 自动续签，Refresh Token 过期则要求重新登录。
+
+```mermaid
+flowchart TD
+    A[用户登录<br/>POST /api/auth/login] --> B{验证密码<br/>verify_password}
+    B -->|失败| C[返回 401 Unauthorized]
+    B -->|成功| D[生成 Access Token<br/>JWT, 有效期60分钟]
+    D --> E[生成 Refresh Token<br/>随机令牌, 有效期7天]
+    E --> F[返回双令牌给客户端]
+    F --> G{Access Token<br/>是否过期?}
+    G -->|未过期| H[正常访问 API]
+    G -->|已过期| I{Refresh Token<br/>是否有效?}
+    I -->|有效| J[签发新 Access Token<br/>refresh_access_token]
+    J --> G
+    I -->|无效/过期| K[要求重新登录<br/>返回 401]
+    K --> A
+```
+
+### 1.5 认证流程图
 
 ```mermaid
 sequenceDiagram
@@ -217,6 +237,65 @@ sequenceDiagram
 | `app_settings` | 应用设置 |
 | `chat_settings_quarantine` | 损坏设置隔离区 |
 | `chat_legacy_imports` | 旧版 Dexie 导入账本 |
+
+#### 数据库表关系图
+
+下图展示了 Studio 数据库核心表之间的关联关系：训练运行与指标的一对多关系，聊天项目、线程与消息的层级结构，以及项目与设置的绑定。
+
+```mermaid
+erDiagram
+    training_runs ||--o{ training_metrics : "包含指标"
+    chat_projects ||--o{ chat_threads : "包含线程"
+    chat_threads ||--o{ chat_messages : "包含消息"
+    chat_projects ||--|| chat_settings : "配置"
+
+    training_runs {
+        int id PK
+        string status
+        string model_name
+        string dataset_name
+        string loss_curve
+    }
+    training_metrics {
+        int id PK
+        int run_id FK
+        int step
+        float loss
+        float learning_rate
+        float grad_norm
+    }
+    chat_projects {
+        int id PK
+        string name
+        string workspace_path
+    }
+    chat_threads {
+        int id PK
+        int project_id FK
+        string model_type
+    }
+    chat_messages {
+        string id PK
+        string thread_id FK
+        string parent_id
+        string role
+        string content
+    }
+    chat_settings {
+        int id PK
+        int project_id FK
+        string key
+        string value_json
+    }
+    app_settings {
+        string key PK
+        string value
+    }
+    scan_folders {
+        int id PK
+        string path
+    }
+```
 
 #### 连接管理
 
@@ -400,6 +479,23 @@ class DeviceType(str, Enum):
 
 ROCm 检测细节（行128-134）：AMD SDK 轮子可能不设置 `torch.version.hip`，因此额外检查 `torch.__version__` 中的 "rocm" 字符串。
 
+#### GPU 检测决策树
+
+下图展示了 `detect_hardware()` 函数的设备类型检测优先级：依次尝试 CUDA/ROCm → XPU → MLX → CPU 回退，确保始终返回可用的计算后端。
+
+```mermaid
+flowchart TD
+    A[detect_hardware] --> B{torch.cuda<br/>is_available?}
+    B -->|是| C{torch.version.hip<br/>或 __version__ 含 rocm?}
+    C -->|是| D["DeviceType.CUDA<br/>(ROCm/HIP 模式)"]
+    C -->|否| E["DeviceType.CUDA<br/>(NVIDIA GPU)"]
+    B -->|否| F{torch.xpu<br/>is_available?}
+    F -->|是| G["DeviceType.XPU<br/>(Intel GPU)"]
+    F -->|否| H{Apple Silicon<br/>且 mlx 可导入?}
+    H -->|是| I["DeviceType.MLX<br/>(Apple Silicon)"]
+    H -->|否| J["DeviceType.CPU<br/>(回退模式)"]
+```
+
 #### GPU 内存信息
 
 `get_gpu_memory_info()` 函数（行203-312）按设备类型返回内存信息：
@@ -475,6 +571,26 @@ Total VRAM = model_weights + lora_adapters + optimizer_states + gradients + acti
 - `DOUBLE_QUANT_4BIT_FACTOR = 3.6`（行19）
 - `CUDA_OVERHEAD_BYTES = 1.4 GB`（行20）
 - `NON_FLASH_ATTENTION_FACTOR = 12.0`（行22）
+
+#### VRAM 估算计算流程
+
+下图展示了 VRAM 估算的逐步计算过程：从模型参数量出发，根据量化方式计算权重占用，再依次叠加 LoRA 适配器、优化器状态、梯度、激活内存和 CUDA 开销，最终得出总 VRAM 需求。
+
+```mermaid
+flowchart LR
+    A[模型参数量] --> B{量化方式?}
+    B -->|QLoRA 4bit| C["权重 = 量化部分 ÷ 3.2<br/>+ 非量化部分 × 2"]
+    B -->|全精度| D["权重 = 参数量 × 2"]
+    C --> E[模型权重]
+    D --> E
+    E --> F["+ LoRA 适配器"]
+    F --> G["+ 优化器状态"]
+    G --> H["+ 梯度"]
+    H --> I["+ 激活内存<br/>梯度检查点 × 1.25 安全系数"]
+    I --> J["+ KV Cache"]
+    J --> K["+ CUDA 开销 1.4GB"]
+    K --> L[总 VRAM 估算]
+```
 
 #### 模型权重计算
 

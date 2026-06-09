@@ -149,6 +149,24 @@ flowchart TD
 
 ### 3.1 后端进程状态模型
 
+#### 后端进程状态机
+
+```mermaid
+stateDiagram-v2
+    [*] --> 未启动
+    未启动 --> 启动中: start_server
+    启动中 --> 运行中: 端口验证通过
+    启动中 --> 异常: 启动失败/超时
+    运行中 --> 停止中: stop_server
+    运行中 --> 异常: 健康检查连续失败
+    停止中 --> 已停止: 进程退出
+    停止中 --> 异常: 停止超时/强制终止
+    异常 --> 启动中: 重试启动
+    已停止 --> 启动中: 重新启动
+    异常 --> 已停止: 清理完成
+    运行中 --> [*]
+```
+
 ```mermaid
 classDiagram
     class BackendProcess {
@@ -504,6 +522,23 @@ classDiagram
 日志文件命名格式：`{flow}-{attempt_id}-s{segment_index:02}.log`
 
 ### 9.3 诊断报告
+
+#### 诊断报告生成流程
+
+```mermaid
+flowchart TD
+    A["收集阶段日志<br/>PhaseLogWriter"] --> B["收集 Tauri 日志<br/>tauri.log 尾部"]
+    B --> C["收集预检/安装/更新摘要"]
+    C --> D["收集后端/认证/看门狗状态"]
+    D --> E["收集设备信号<br/>CPU/OS/架构"]
+    E --> F["数据脱敏处理<br/>redaction.rs"]
+    F --> G["正则替换敏感信息<br/>令牌/密钥/路径/邮箱"]
+    G --> H["大小限制检查<br/>单文件≤200KB<br/>总计≤1MB"]
+    H -->|未超限| I["生成完整报告"]
+    H -->|超限| J["截断正文保留页脚"]
+    J --> I
+    I --> K["输出诊断报告<br/>render_report"]
+```
 
 `diagnostics/report.rs` 的 `render_report` 函数生成完整的支持诊断报告，包含：
 

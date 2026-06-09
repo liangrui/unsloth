@@ -172,7 +172,48 @@ CORS 配置根据运行模式区分：
 - **API-only 模式**（Tauri 桌面应用）：仅允许 `tauri://localhost`、`http://localhost` 等特定来源
 - **标准模式**：允许所有来源（`["*"]`）
 
-### 1.5 路由注册
+### 1.5 请求生命周期
+
+下面的时序图展示了从客户端发起请求到最终返回响应的完整生命周期，中间件按 FastAPI 逆序注册规则执行（最后注册的最先执行）：
+
+```mermaid
+sequenceDiagram
+    participant Client as 客户端
+    participant CORS as CORSMiddleware
+    participant MaxBody as MaxBodyMiddleware
+    participant Security as SecurityHeadersMiddleware
+    participant Logging as LoggingMiddleware
+    participant Router as 路由处理器
+    participant Core as 核心模块/存储
+
+    Client->>CORS: HTTP 请求
+    CORS->>CORS: 检查 Origin 是否允许
+    alt Origin 不允许
+        CORS-->>Client: 403 Forbidden
+    end
+    CORS->>MaxBody: 传递请求
+    MaxBody->>MaxBody: 累积读取请求体
+    alt 请求体超限
+        MaxBody-->>Client: 413 Payload Too Large
+    end
+    MaxBody->>Security: 传递请求
+    Security->>Logging: 传递请求
+    Logging->>Logging: 记录请求日志 (structlog)
+    Logging->>Router: 传递至路由处理器
+    Router->>Router: 认证检查 (Depends)
+    Router->>Core: 调用业务逻辑
+    Core-->>Router: 返回业务数据
+    Router-->>Logging: 返回响应
+    Logging->>Logging: 记录响应日志
+    Logging-->>Security: 传递响应
+    Security->>Security: 注入安全头 (CSP/X-Frame-Options 等)
+    Security-->>MaxBody: 传递响应
+    MaxBody-->>CORS: 传递响应
+    CORS->>CORS: 注入 CORS 头
+    CORS-->>Client: HTTP 响应
+```
+
+### 1.6 路由注册
 
 所有 API 路由在 `main.py` 第 728-748 行集中注册：
 
@@ -222,6 +263,116 @@ app.include_router(training_history_router, prefix = "/api/train", tags = ["trai
 ## 二、API 路由体系
 
 ### 2.1 路由架构总览
+
+下面的类图按功能分组展示了路由模块的层次结构，清晰呈现各路由的职责划分和依赖关系：
+
+```mermaid
+classDiagram
+    class FastAPIApp {
+        +include_router(router, prefix, tags)
+    }
+
+    class 认证路由 {
+        prefix: /api/auth
+        +login()
+        +desktop_login()
+        +refresh()
+        +logout()
+        +change_password()
+        +api_keys_crud()
+    }
+
+    class 训练路由 {
+        prefix: /api/train
+        +start()
+        +stop()
+        +status()
+        +progress_SSE()
+        +metrics()
+    }
+
+    class 训练历史路由 {
+        prefix: /api/train
+        +list_runs()
+        +get_run()
+        +update_run()
+        +delete_run()
+    }
+
+    class 推理路由 {
+        prefix: /api/inference + /v1
+        +load()
+        +unload()
+        +generate_stream()
+        +chat_completions()
+        +completions()
+        +models()
+    }
+
+    class 模型路由 {
+        prefix: /api/models
+        +list()
+        +checkpoints()
+        +local()
+        +gguf_variants()
+        +browse_folders()
+    }
+
+    class 数据路由 {
+        prefix: /api/datasets
+        +check_format()
+        +ai_assist_mapping()
+        +upload()
+        +local()
+    }
+
+    class 数据配方路由 {
+        prefix: /api/data-recipe
+        +jobs_crud()
+        +seed_upload()
+        +validate()
+        +mcp_tools()
+    }
+
+    class 导出路由 {
+        prefix: /api/export
+        +load_checkpoint()
+        +merged_model()
+        +gguf()
+        +lora_adapter()
+    }
+
+    class 聊天历史路由 {
+        prefix: /api/chat
+        +threads_crud()
+        +messages_rw()
+        +projects_crud()
+        +export_import()
+    }
+
+    class 配置路由 {
+        prefix: /api/providers + /api/settings + /api/mcp/servers
+        +providers_crud()
+        +test_connectivity()
+        +upload_limit()
+        +mcp_servers_crud()
+    }
+
+    FastAPIApp --> 认证路由 : tags=["auth"]
+    FastAPIApp --> 训练路由 : tags=["training"]
+    FastAPIApp --> 训练历史路由 : tags=["training-history"]
+    FastAPIApp --> 推理路由 : tags=["inference","openai-compat"]
+    FastAPIApp --> 模型路由 : tags=["models"]
+    FastAPIApp --> 数据路由 : tags=["datasets"]
+    FastAPIApp --> 数据配方路由 : tags=["data-recipe"]
+    FastAPIApp --> 导出路由 : tags=["export"]
+    FastAPIApp --> 聊天历史路由 : tags=["chat"]
+    FastAPIApp --> 配置路由 : tags=["providers","settings","mcp"]
+
+    训练路由 ..> 训练历史路由 : 共享 /api/train 前缀
+    推理路由 ..> 模型路由 : 模型加载依赖
+    导出路由 ..> 推理路由 : 卸载推理释放显存
+```
 
 ```mermaid
 graph LR
@@ -507,6 +658,113 @@ API 密钥通过 RSA 加密传输：前端使用公钥加密，后端使用私�
 
 ### 3.1 模型目录结构
 
+下面的类图展示了关键 Pydantic 模型之间的继承与组合关系，涵盖认证、推理、导出三大核心领域：
+
+```mermaid
+classDiagram
+    class BaseModel {
+        <<Pydantic Base>>
+    }
+
+    class AuthLoginRequest {
+        +username: str
+        +password: str
+    }
+
+    class AuthStatusResponse {
+        +initialized: bool
+        +default_username: str
+        +requires_password_change: bool
+    }
+
+    class ChangePasswordRequest {
+        +current_password: str
+        +new_password: str
+    }
+
+    class Token {
+        +access_token: str
+        +refresh_token: str
+        +token_type: str
+        +must_change_password: bool
+    }
+
+    class ExportCommonOptions {
+        +save_directory: str
+        +push_to_hub: bool
+        +repo_id: Optional~str~
+        +hf_token: Optional~str~
+        +private: bool
+    }
+
+    class ExportMergedModelRequest {
+        +format_type: Literal
+    }
+
+    class ExportGGUFRequest {
+        +save_directory: str
+        +quantization_method: str
+        +push_to_hub: bool
+    }
+
+    class LoadRequest {
+        +model: str
+        +gguf_variant: Optional~str~
+        +use_4bit: bool
+        +gpu_selector: Optional~list~
+    }
+
+    class ChatCompletionRequest {
+        +model: str
+        +messages: list~ChatMessage~
+        +top_k: int
+        +min_p: float
+        +enable_thinking: Optional~bool~
+        +provider_id: Optional~str~
+        +encrypted_api_key: Optional~str~
+    }
+
+    class ChatMessage {
+        +role: str
+        +content: Optional~str~
+        +tool_calls: Optional~list~
+    }
+
+    class ContentPart {
+        <<Discriminated Union>>
+        +type: text | image_url | input_document | reasoning
+    }
+
+    class ResponsesRequest {
+        +model: str
+        +input: list~ResponsesInputItem~
+    }
+
+    class AnthropicMessagesRequest {
+        +model: str
+        +messages: list~AnthropicMessage~
+        +system: Optional~str~
+    }
+
+    BaseModel <|-- AuthLoginRequest
+    BaseModel <|-- AuthStatusResponse
+    BaseModel <|-- ChangePasswordRequest
+    BaseModel <|-- Token
+    BaseModel <|-- ExportCommonOptions
+    BaseModel <|-- ExportGGUFRequest
+    BaseModel <|-- LoadRequest
+    BaseModel <|-- ChatCompletionRequest
+    BaseModel <|-- ResponsesRequest
+    BaseModel <|-- AnthropicMessagesRequest
+
+    ExportCommonOptions <|-- ExportMergedModelRequest : 继承
+
+    ChatCompletionRequest *-- ChatMessage : 包含
+    ChatMessage *-- ContentPart : 包含
+    ResponsesRequest *-- ResponsesInputItem : 包含
+    AnthropicMessagesRequest *-- AnthropicMessage : 包含
+```
+
 ```
 models/
 ├── __init__.py          # 统一导出
@@ -652,6 +910,43 @@ class CheckFormatRequest(BaseModel):
 ### 4.1 run.py 启动流程
 
 **文件**：`run.py`（1005 行）
+
+`run_server()` 函数（第 693-909 行）是服务器启动的核心入口。下面的流程图展示了从调用 `run_server()` 到服务器就绪的完整启动流程：
+
+```mermaid
+flowchart TD
+    START([run_server 被调用]) --> ENV[设置环境变量<br/>UNSLOTH_API_ONLY 等]
+    ENV --> NEST[应用 nest_asyncio<br/>允许嵌套事件循环]
+    NEST --> MKDIR[确保必要目录存在<br/>studio_root/share 等]
+    MKDIR --> PORT_CHECK{端口是否可用?}
+    PORT_CHECK -->|可用| RESOLVE
+    PORT_CHECK -->|被占用| FIND_PORT[自动递增查找空闲端口<br/>_find_free_port]
+    FIND_PORT --> WILDCARD{通配符绑定<br/>0.0.0.0?}
+    WILDCARD -->|是| CHECK_LOCAL[额外检查 localhost<br/>是否被占用]
+    WILDCARD -->|否| RESOLVE
+    CHECK_LOCAL --> RESOLVE
+    RESOLVE[解析前端构建路径<br/>_resolve_frontend_path] --> SETUP_FE[挂载前端静态文件<br/>setup_frontend]
+    SETUP_FE --> EXT_IP[解析外部 IP 地址]
+    EXT_IP --> UVICORN_LOG[安装 uvicorn 日志重写<br/>替换默认格式化器]
+    UVICORN_LOG --> CREATE_SERVER[创建 _ReadyServer<br/>继承 uvicorn.Server]
+    CREATE_SERVER --> EXPOSE_SHUTDOWN[暴露 shutdown 回调<br/>供 /api/shutdown 调用]
+    EXPOSE_SHUTDOWN --> DAEMON_START[在守护线程中<br/>启动 Uvicorn]
+    DAEMON_START --> WAIT_READY[等待 ready_event<br/>服务器就绪信号]
+    WAIT_READY --> PID_FILE[写入 PID 文件<br/>studio_server.pid]
+    PID_FILE --> BANNER[输出启动横幅<br/>本地/网络访问 URL]
+    BANNER --> DONE([返回 app 实例])
+
+    subgraph 信号处理
+        SIGINT[注册 SIGINT 处理器]
+        SIGTERM[注册 SIGTERM 处理器]
+        SIGBREAK[注册 SIGBREAK 处理器<br/>仅 Windows]
+    end
+
+    EXPOSE_SHUTDOWN --> SIGINT & SIGTERM & SIGBREAK
+
+    SIGINT & SIGTERM & SIGBREAK --> GRACEFUL[_graceful_shutdown<br/>按序关闭子进程]
+    GRACEFUL --> CLOSE_ORDER[关闭顺序:<br/>uvicorn → 推理 → 导出 → 训练 → llama-server]
+```
 
 `run_server()` 函数（第 693-909 行）是服务器启动的核心入口：
 

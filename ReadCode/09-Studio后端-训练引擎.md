@@ -151,6 +151,38 @@ flowchart TD
 | `complete` | 标记训练完成，触发 DB 最终化 |
 | `error` | 记录错误信息，触发 DB 最终化 |
 
+**TrainingBackend 与 worker 子进程交互时序：**
+
+```mermaid
+sequenceDiagram
+    participant 主进程 as TrainingBackend (主进程)
+    participant EQ as event_queue
+    participant SQ as stop_queue
+    participant 子进程 as worker (子进程)
+
+    主进程->>主进程: start_training() 构建 config
+    主进程->>EQ: 创建 event_queue
+    主进程->>SQ: 创建 stop_queue
+    主进程->>子进程: spawn 子进程
+    主进程->>主进程: 启动 _pump_thread
+
+    子进程->>子进程: 环境准备 & 模型加载
+    子进程->>EQ: put({type: "status", ...})
+    主进程->>EQ: get() → 更新状态消息
+
+    子进程->>子进程: 开始训练
+    loop 事件泵循环
+        子进程->>EQ: put({type: "progress", step/loss/lr})
+        主进程->>EQ: get() → 更新进度 & 缓冲DB写入
+    end
+
+    主进程->>SQ: put(save=True) 请求停止
+    子进程->>SQ: get() → 保存检查点
+    子进程->>EQ: put({type: "complete", output_dir})
+    主进程->>EQ: get() → _finalize_run_in_db()
+    主进程->>主进程: 标记训练完成
+```
+
 ### 1.5 DB 持久化
 
 训练指标通过缓冲机制批量写入 SQLite 数据库：
@@ -361,6 +393,39 @@ def _make_wrapper(original, install_fn, gate_name, post_available_fn=None):
 
 钩子挂载到 `transformers.utils.import_utils` 的 `is_flash_linear_attention_available` 和 `is_causal_conv1d_available` 函数上，使得模型首次查询可用性时自动触发安装，无需提前猜测模型需求。
 
+**worker.py 完整生命周期：**
+
+```mermaid
+flowchart TD
+    A["子进程启动<br/>run_training_process()"] --> B["环境准备阶段"]
+    B --> B1["离线检测<br/>DNS 探测 huggingface.co"]
+    B --> B2["版本激活<br/>_activate_transformers_version()"]
+    B --> B3["内核安装<br/>causal-conv1d / flash-attn / mamba-ssm"]
+    B --> B4["启动方式<br/>Linux: fork / Windows: 特殊处理"]
+
+    B1 & B2 & B3 & B4 --> C["快速路径钩子<br/>_install_fast_path_hooks()"]
+    C --> C1["挂载到 transformers.import_utils"]
+    C1 --> C2["延迟安装: 首次查询时触发"]
+
+    C2 --> D{"硬件平台?"}
+    D -->|"Apple Silicon (MLX)"| E["MLX 训练路径<br/>_run_mlx_training()"]
+    D -->|"CUDA / ROCm"| F{"模型类型?"}
+
+    F -->|"嵌入模型"| G["嵌入训练路径<br/>_run_embedding_training()"]
+    F -->|"语言/视觉模型"| H["主训练流程<br/>UnslothTrainer"]
+
+    H --> H1["pre_detect_and_load_tokenizer()"]
+    H1 --> H2["load_and_format_dataset()"]
+    H2 --> H3["load_model()"]
+    H3 --> H4["prepare_model_for_training()"]
+    H4 --> H5["_train_worker()"]
+
+    E & G & H5 --> I{"训练结果?"}
+    I -->|"成功"| J["发送 complete 事件"]
+    I -->|"OOM"| K["发送 OOM 错误提示"]
+    I -->|"其他错误"| L["发送 error 事件"]
+```
+
 ### 3.4 MLX 训练路径
 
 `_run_mlx_training()` (第1218-1750行) 是 Apple Silicon 的独立训练路径，使用 `MLXTrainer` 替代 `SFTTrainer`：
@@ -540,6 +605,16 @@ lora:
 2. 本地路径的后1-2个组件匹配
 3. 模型名直接转换（`/` → `_`）匹配
 4. 兜底使用 `default.yaml`
+
+**配置优先级链（高优先级 → 低优先级）：**
+
+```mermaid
+graph LR
+    E["用户显式参数<br/>最高优先级"] --> D["最终训练配置"]
+    A["模型专属 YAML<br/>unsloth_Qwen2.5-7B.yaml"] -->|"1. 精确匹配"| D
+    B["家族默认配置<br/>MODEL_NAME_MAPPING"] -->|"2. 本地路径/名称匹配"| D
+    C["兜底默认配置<br/>default.yaml"] -->|"3. 兜底填充"| D
+```
 
 ### 5.4 推理默认配置
 

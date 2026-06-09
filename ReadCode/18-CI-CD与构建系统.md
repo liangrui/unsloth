@@ -97,6 +97,37 @@ on:
 
 `fail-fast: false` 确保每个矩阵单元独立运行，一个版本的失败不会取消其他版本——因为不同版本间的漂移信号需要独立观察。
 
+下图展示了核心测试 CI 的矩阵策略与三层测试流程：
+
+```mermaid
+flowchart LR
+    A[触发: PR/push] --> B{矩阵策略 fail-fast=false}
+    B -->|矩阵1| C1[t4576-trl0latest<br/>transformers 4.57.6<br/>TRL >=0.18.2]
+    B -->|矩阵2| C2[tlatest5-trl1latest<br/>transformers >=5<br/>TRL >=1]
+    B -->|矩阵3| C3[pyproject<br/>动态解析版本]
+
+    C1 & C2 & C3 --> D[环境准备]
+    D --> D1[安装 unsloth_zoo]
+    D1 --> D2[安装指定版本依赖]
+
+    D2 --> E[漂移检测层]
+    E --> E1[import_fixes 漂移<br/>18个检测器]
+    E --> E2[公共 API 表面<br/>9个检测器]
+    E --> E3[回调签名漂移]
+
+    E1 & E2 & E3 --> F[功能测试层]
+    F --> F1[Bucket-A CPU 测试]
+    F --> F2[unsloth_zoo pytest]
+    F --> F3[compiler test_apply_fused_lm_head]
+
+    F1 & F2 & F3 --> G[深度验证层]
+    G --> G1[静态符号检查]
+    G --> G2[运行时 patch_* 验证]
+    G --> G3[编译器缓存不变量]
+    G --> G4[全模型编译扫描<br/>~383个模型]
+    G --> G5[TRL Trainer + MoE]
+```
+
 ### 2.3 关键环境变量
 
 ```yaml
@@ -205,6 +236,46 @@ flowchart TD
     F --> F1[验证 latest.json]
     F1 --> F2[防止通道降级]
     F2 --> F3[上传 desktop-latest]
+```
+
+下图展示了桌面版发布的完整时序流程，从手动触发到更新通道发布的各阶段交互：
+
+```mermaid
+sequenceDiagram
+    participant Dev as 开发者
+    participant GH as GitHub Actions
+    participant PV as prepare-version
+    participant Build as build 矩阵
+    participant Sign as 代码签名
+    participant Pub as publish-updater-channel
+
+    Dev->>GH: 手动触发 (输入版本号)
+    GH->>PV: 启动版本验证
+    PV->>PV: 校验 SemVer 格式
+    PV->>PV: 解析 MIN_DESKTOP_BACKEND_VERSION
+    PV->>PV: 轮询 PyPI 确认包已发布 (最多5次)
+    PV->>PV: 验证 Studio stamp
+    PV->>PV: 检查更新通道降级
+
+    PV-->>Build: 验证通过，启动构建
+    par 并行构建三平台
+        Build->>Sign: macOS Apple Silicon
+        Sign->>Sign: Apple 证书导入 + 公证
+    and
+        Build->>Sign: Linux x64
+        Sign->>Sign: Tauri 签名密钥
+    and
+        Build->>Sign: Windows x64
+        Sign->>Sign: Azure Trusted Signing
+    end
+
+    Sign-->>Pub: 构建签名完成
+    Pub->>Pub: 下载 latest.json
+    Pub->>Pub: 验证三平台完整性
+    Pub->>Pub: 验证 URL 指向版本化 release
+    Pub->>Pub: 再次降级保护检查
+    Pub->>Pub: 上传至 desktop-latest 通道
+    Pub-->>Dev: 发布完成通知
 ```
 
 ### 4.2 版本验证
@@ -385,6 +456,42 @@ flowchart TD
 - **npm lockfile**：验证 `resolved` URL 来源（必须为 `registry.npmjs.org`）、`integrity` 字段存在、已知 IOC 字符串
 - **Cargo.lock**：验证 `source` 字段来源（必须为 `crates.io`）、已知 cargo IOC 字符串
 
+下图展示了安全审计流水线从多维度扫描到最终报告的完整流程：
+
+```mermaid
+flowchart TD
+    A[PR / 定时触发] --> B{安全审计流水线}
+
+    B --> C[pip 扫描]
+    C --> C1[pip-audit 漏洞检测]
+    C --> C2[scan_packages.py<br/>3分片并行扫描]
+    C2 --> C2a[hf-stack 分片]
+    C2 --> C2b[studio 分片]
+    C2 --> C2c[extras 分片]
+    C2a & C2b & C2c --> C3[恶意模式检测<br/>.pth/凭据/混淆/投递器]
+
+    B --> D[npm 扫描]
+    D --> D1[npm audit]
+    D --> D2[scan_npm_packages.py<br/>直接下载 tarball]
+    D2 --> D3[SHA-512 integrity 验证]
+    D3 --> D4[安全解压 + IOC 扫描]
+
+    B --> E[Lockfile 审计]
+    E --> E1[npm: resolved URL + integrity]
+    E --> E2[Cargo: source 来源验证]
+    E --> E3[IOC 字符串检测]
+
+    B --> F[综合扫描]
+    F --> F1[OSV-Scanner CVE 检测]
+    F --> F2[Semgrep 代码分析]
+    F --> F3[TruffleHog 密钥检测]
+    F --> F4[CycloneDX SBOM 生成]
+
+    C1 & C3 & D1 & D4 & E1 & E2 & E3 & F1 & F2 & F3 & F4 --> G{发现漏洞?}
+    G -->|是| H[阻止合并 / 发出告警]
+    G -->|否| I[审计通过]
+```
+
 ---
 
 ## 8. 构建脚本
@@ -397,6 +504,42 @@ Studio 版本标记与验证工具。核心功能：
 - **原子写入**：`_atomic_write_text` 使用 `tempfile.mkstemp` + `os.fsync` + `os.replace`，确保崩溃后文件不会损坏
 - **发布验证**：`--verify-dist` 模式检查 wheel/sdist 中的 `_studio_release_build.py` 是否包含正确版本
 - **脏工作树保护**：`--require-release` 模式拒绝从脏的 tag checkout 发布
+
+下图展示了 `stamp_studio_release.py` 的版本解析优先级与打标流程：
+
+```mermaid
+flowchart TD
+    A[stamp_studio_release.py 启动] --> B{版本解析}
+
+    B -->|优先级1| C{UNSLOTH_STUDIO_RELEASE_VERSION<br/>环境变量存在?}
+    C -->|是| D[使用环境变量版本]
+    C -->|否| E{GITHUB_REF_NAME<br/>为 tag?}
+    E -->|是| F[提取 tag 版本]
+    E -->|否| G{git describe<br/>--exact-match?}
+    G -->|是| H[提取 git tag 版本]
+    G -->|否| I[无版本 → dev 模式]
+
+    D & F & H --> J{--require-release 模式?}
+    J -->|是| K{工作树是否干净?}
+    K -->|否| L[❌ 拒绝: 脏工作树保护]
+    K -->|是| M[原子写入版本文件]
+    J -->|否| M
+
+    I --> N[跳过版本标记]
+
+    M --> O[_atomic_write_text]
+    O --> O1[tempfile.mkstemp 创建临时文件]
+    O1 --> O2[写入版本内容]
+    O2 --> O3[os.fsync 强制刷盘]
+    O3 --> O4[os.replace 原子替换]
+
+    O4 --> P{--verify-dist 模式?}
+    P -->|是| Q[检查 wheel/sdist 中<br/>_studio_release_build.py]
+    Q --> Q1{版本标记正确?}
+    Q1 -->|是| R[✅ 验证通过]
+    Q1 -->|否| S[❌ 验证失败]
+    P -->|否| T[完成]
+```
 
 ### 8.2 scan_packages.py
 

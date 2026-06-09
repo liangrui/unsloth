@@ -109,6 +109,52 @@ type RecipeRecord = {
 
 配方工作室是整个数据配方的核心编辑器，基于 **ReactFlow** 实现可视化图编辑。它采用 Zustand 管理全局状态，支持多种节点类型（采样器、LLM、验证器、表达式、种子数据、模型配置等）的添加、连接和配置。
 
+以下是 ReactFlow 图编辑器的节点类型体系，展示三大类节点及其配置：
+
+```mermaid
+graph TD
+    ROOT[ReactFlow 节点类型] --> INPUT[输入节点 InputNode]
+    ROOT --> PROC[处理器节点 ProcessorNode]
+    ROOT --> OUTPUT[输出节点 OutputNode]
+
+    INPUT --> SEED[Seed 种子数据节点]
+    SEED --> SEED_HF[HF 数据集来源]
+    SEED --> SEED_LOCAL[本地文件来源]
+    SEED --> SEED_UNSTRUCTURED[文档来源]
+    SEED --> SEED_GITHUB[GitHub 仓库来源]
+
+    PROC --> SAMPLER[Sampler 采样器节点]
+    SAMPLER --> S_CAT[Category 分类采样]
+    SAMPLER --> S_SUB[Subcategory 子分类采样]
+    SAMPLER --> S_UNI[Uniform 均匀分布]
+    SAMPLER --> S_GAU[Gaussian 高斯分布]
+    SAMPLER --> S_BER[Bernoulli 伯努利]
+    SAMPLER --> S_DT[Datetime 日期时间]
+    SAMPLER --> S_TD[Timedelta 时间差]
+    SAMPLER --> S_UUID[UUID 唯一标识]
+    SAMPLER --> S_PERSON[Person 人物信息]
+
+    PROC --> LLM[LLM 大模型节点]
+    LLM --> LLM_TEXT[Text 文本生成]
+    LLM --> LLM_STRUCT[Structured 结构化输出]
+    LLM --> LLM_CODE[Code 代码生成]
+    LLM --> LLM_JUDGE[Judge 评分]
+
+    PROC --> EXPR[Expression 表达式节点]
+    EXPR --> EXPR_JINJA[Jinja 表达式配置]
+
+    PROC --> VALIDATOR[Validator 验证器节点]
+    VALIDATOR --> VAL_CODE[Code 代码验证]
+    VALIDATOR --> VAL_OXC[OXC 代码检查]
+
+    OUTPUT --> MODEL[模型基础设施节点]
+    MODEL --> MP[ModelProvider 提供者配置]
+    MODEL --> MC[ModelConfig 模型预设配置]
+    MODEL --> TC[ToolProfile MCP工具配置]
+
+    OUTPUT --> NOTE[MarkdownNote 笔记节点]
+```
+
 ```mermaid
 graph TB
     subgraph 页面层
@@ -568,6 +614,46 @@ sequenceDiagram
 ### 3.1 模块概览
 
 导出模块位于 `features/export/`，提供模型导出的完整工作流：选择源模型/检查点 → 选择导出方法 → 选择量化级别 → 配置目标 → 执行导出。
+
+以下是导出页面的用户操作流程，展示从选择模型到最终下载的完整步骤：
+
+```mermaid
+flowchart TD
+    A[进入导出页面] --> B[选择源模式]
+    B --> B1{源模式?}
+    B1 -->|checkpoint| C1[选择训练运行]
+    C1 --> C2[选择检查点<br/>查看 loss 值]
+    B1 -->|model| C3[选择模型来源]
+    C3 --> C4{模型来源?}
+    C4 -->|HuggingFace| C5[搜索 HF 模型]
+    C4 -->|本地| C6[浏览本地模型列表]
+    C2 --> D[选择导出方法]
+    C5 --> D
+    C6 --> D
+
+    D --> D1{导出方法?}
+    D1 -->|merged| E1[Merged Model<br/>完整 16-bit 模型]
+    D1 -->|lora| E2[LoRA Only<br/>轻量适配器文件]
+    D1 -->|gguf| E3[GGUF / Llama.cpp<br/>量化格式]
+
+    E1 --> F[配置导出目标]
+    E2 --> F
+    E3 --> E3Q[选择量化级别<br/>Q2_K_L / Q3_K_M / Q4_K_M<br/>Q5_K_M / Q6_K / Q8_0 / BF16 / F16]
+    E3Q --> F
+
+    F --> F1{目标类型?}
+    F1 -->|本地保存| G1[设置本地路径]
+    F1 -->|推送到 Hub| G2[配置 Hub 信息<br/>用户名/组织/模型名/Token/私有]
+
+    G1 --> H[开始导出]
+    G2 --> H
+
+    H --> I[查看实时日志<br/>SSE 日志流]
+    I --> J{导出结果?}
+    J -->|成功| K[查看输出路径<br/>或 Hub 推送成功信息]
+    J -->|失败| L[查看错误日志]
+    K --> M[下载导出文件]
+```
 
 ```mermaid
 graph TD
